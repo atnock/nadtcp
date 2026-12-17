@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nadtcp"
+version = "0.4.0"
+description = "Library for TCP/IP enabled NAD amplifiers. Currently only the C338 is supported."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "mindigmarton" }]
+requires-python = ">=3.9"
+dependencies = []
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Framework :: AsyncIO",
+]
+
+[project.urls]
+Homepage = "https://github.com/atnock/nadtcp"
+
+[tool.setuptools]
+packages = ["nadtcp"]

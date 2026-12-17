@@ -1,6 +1,6 @@
 import asyncio
-import socket
 import logging
+import socket
 import time
 
 _LOGGER = logging.getLogger(__name__)
@@ -46,7 +46,8 @@ C338_CMDS = {
          },
     'Main.Volume':
         {'supported_operators': ['+', '-', '=', '?'],
-         'values': range(-80, 0),
+         'min': -80,
+         'max': 0,
          'type': float
          },
     'Main.Bass':
@@ -90,7 +91,7 @@ class NADReceiverTCPC338(asyncio.Protocol):
 
     CMD_MIN_INTERVAL = 0.15
 
-    def __init__(self, host, loop, state_changed_cb=None,
+    def __init__(self, host, loop=None, state_changed_cb=None,
                  reconnect_interval=15, connect_timeout=10):
         self._loop = loop
         self._host = host
@@ -105,12 +106,28 @@ class NADReceiverTCPC338(asyncio.Protocol):
         self._closing = False
         self._state = {}
 
+        self._cmd_lock = asyncio.Lock()
+        # keep references to background tasks so they are not garbage
+        # collected before completion
+        self._tasks = set()
+
+    def _get_loop(self):
+        if self._loop is None:
+            self._loop = asyncio.get_running_loop()
+        return self._loop
+
+    def _create_task(self, coro):
+        task = self._get_loop().create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
     @staticmethod
     def make_command(command, operator, value=None):
         cmd_desc = C338_CMDS[command]
         # validate operator
         if operator in cmd_desc['supported_operators']:
-            if operator is '=' and value is None:
+            if operator == '=' and value is None:
                 raise ValueError("No value provided")
             elif operator in ['?', '-', '+'] and value is not None:
                 raise ValueError(
@@ -120,7 +137,14 @@ class NADReceiverTCPC338(asyncio.Protocol):
                 cmd = command + operator
             else:
                 # validate value
-                if 'values' in cmd_desc:
+                if 'min' in cmd_desc or 'max' in cmd_desc:
+                    value = cmd_desc.get('type', float)(value)
+                    if (value < cmd_desc.get('min', value)
+                            or value > cmd_desc.get('max', value)):
+                        raise ValueError(
+                            "Given value \'%s\' is not between %s and %s"
+                            % (value, cmd_desc.get('min'), cmd_desc.get('max')))
+                elif 'values' in cmd_desc:
                     if 'type' in cmd_desc and cmd_desc['type'] == bool:
                         value = cmd_desc['values'][int(value)]
                     elif value not in cmd_desc['values']:
@@ -135,9 +159,15 @@ class NADReceiverTCPC338(asyncio.Protocol):
 
     @staticmethod
     def parse_part(response):
-        key, value = response.split('=')
+        """Parse a 'Key=Value' line. Returns (None, None) if unparsable."""
+        if '=' not in response:
+            return None, None
+        key, value = response.split('=', 1)
 
-        cmd_desc = C338_CMDS[key]
+        cmd_desc = C338_CMDS.get(key)
+        if cmd_desc is None:
+            # unknown key (e.g. newer firmware): keep the raw string value
+            return key, value
 
         # convert the data to the correct type
         if 'type' in cmd_desc:
@@ -149,16 +179,26 @@ class NADReceiverTCPC338(asyncio.Protocol):
         return key, value
 
     def connection_made(self, transport):
+        if self._closing:
+            # disconnect() was called while the connection was in progress
+            transport.close()
+            return
+
         self._transport = transport
+        self._buffer = ''
 
         sock = self._transport.get_extra_info('socket')
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-        sock.setsockopt(socket.SOL_TCP, socket.TCP_KEEPIDLE, 1)
-        sock.setsockopt(socket.SOL_TCP, socket.TCP_KEEPINTVL, 10)
-        sock.setsockopt(socket.SOL_TCP, socket.TCP_KEEPCNT, 3)
+        if sock is not None:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            # these options are Linux specific
+            for opt, val in (('TCP_KEEPIDLE', 1), ('TCP_KEEPINTVL', 10),
+                             ('TCP_KEEPCNT', 3)):
+                if hasattr(socket, opt):
+                    sock.setsockopt(socket.IPPROTO_TCP,
+                                    getattr(socket, opt), val)
 
         _LOGGER.debug("Connected to %s", self._host)
-        self._loop.create_task(self.exec_command('Main', '?'))
+        self._create_task(self.exec_command('Main', '?'))
 
     def data_received(self, data):
         data = data.decode('utf-8').replace('\x00', '')
@@ -168,7 +208,17 @@ class NADReceiverTCPC338(asyncio.Protocol):
         new_state = {}
         while '\r\n' in self._buffer:
             line, self._buffer = self._buffer.split('\r\n', 1)
-            key, value = self.parse_part(line)
+            if not line:
+                continue
+            try:
+                key, value = self.parse_part(line)
+            except (ValueError, TypeError) as err:
+                _LOGGER.warning("Unable to parse %r from %s: %s",
+                                line, self._host, err)
+                continue
+            if key is None:
+                _LOGGER.debug("Ignoring unparsable line %r", line)
+                continue
             new_state[key] = value
 
             # volume changes implicitly disables mute,
@@ -179,7 +229,7 @@ class NADReceiverTCPC338(asyncio.Protocol):
             _LOGGER.debug("state changed %s", new_state)
             self._state.update(new_state)
             if self._state_changed_cb:
-                self._state_changed_cb(self._state)
+                self._state_changed_cb(dict(self._state))
 
     def connection_lost(self, exc):
         if exc:
@@ -191,44 +241,63 @@ class NADReceiverTCPC338(asyncio.Protocol):
 
         self._state.clear()
         if self._state_changed_cb:
-            self._state_changed_cb(self._state)
+            self._state_changed_cb({})
 
         if not self._closing:
-            self._loop.create_task(self.connect())
+            self._create_task(self._reconnect())
 
     async def connect(self):
         self._closing = False
 
+        loop = self._get_loop()
+
         while not self._closing and not self._transport:
             try:
                 _LOGGER.debug("Connecting to %s", self._host)
-                connection = self._loop.create_connection(
-                    lambda: self, self._host, NADReceiverTCPC338.PORT)
                 await asyncio.wait_for(
-                    connection, timeout=self._connect_timeout)
+                    loop.create_connection(
+                        lambda: self, self._host, NADReceiverTCPC338.PORT),
+                    timeout=self._connect_timeout)
                 return
-            except (ConnectionRefusedError, OSError, asyncio.TimeoutError):
-                _LOGGER.exception("Error connecting to %s, reconnecting in %ss",
-                                  self._host, self._reconnect_interval,
-                                  exc_info=True)
+            except (OSError, asyncio.TimeoutError) as err:
+                _LOGGER.warning("Error connecting to %s (%s), reconnecting "
+                                "in %ss", self._host, err or type(err).__name__,
+                                self._reconnect_interval)
                 await asyncio.sleep(self._reconnect_interval)
+
+    async def _reconnect(self):
+        # small delay to avoid hammering the device after a drop
+        await asyncio.sleep(1)
+        if not self._closing:
+            await self.connect()
 
     async def disconnect(self):
         self._closing = True
         if self._transport:
             self._transport.close()
+        current = asyncio.current_task()
+        for task in list(self._tasks):
+            if task is not current:
+                task.cancel()
 
     async def exec_command(self, command, operator, value=None):
-        if self._transport:
+        # validate before waiting so errors are raised immediately
+        cmd = self.make_command(command, operator, value)
+        async with self._cmd_lock:
+            if not self._transport:
+                _LOGGER.debug("Not connected, dropping command %s", cmd)
+                return
             # throttle commands to CMD_MIN_INTERVAL
             cmd_wait_time = (self._last_cmd_time
-                             + NADReceiverTCPC338.CMD_MIN_INTERVAL) - time.time()
+                             + NADReceiverTCPC338.CMD_MIN_INTERVAL
+                             - time.monotonic())
             if cmd_wait_time > 0:
                 await asyncio.sleep(cmd_wait_time)
-            cmd = self.make_command(command, operator, value)
+            if not self._transport:
+                return
             self._transport.write(cmd.encode('utf-8'))
 
-            self._last_cmd_time = time.time()
+            self._last_cmd_time = time.monotonic()
 
     async def status(self):
         """Return the state of the device."""
